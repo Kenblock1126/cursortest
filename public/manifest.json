@@ -1,0 +1,9 @@
+{
+  "name": "圆圆记账",
+  "short_name": "圆圆记账",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6efe6",
+  "theme_color": "#c2411d",
+  "lang": "zh-CN"
+}
