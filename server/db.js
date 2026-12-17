@@ -79,6 +79,20 @@ CREATE INDEX IF NOT EXISTS idx_tx_user_date ON transactions(user_id, occurred_on
 CREATE UNIQUE INDEX IF NOT EXISTS idx_budget ON budgets(user_id, ledger_id, category_id, month);
 `);
 
+const userColumns = db.prepare(`PRAGMA table_info(users)`).all().map((column) => column.name);
+if (!userColumns.includes('is_admin')) {
+  db.exec(`ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`);
+}
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS ledger_permissions (
+  user_id INTEGER NOT NULL,
+  ledger_id INTEGER NOT NULL,
+  role TEXT NOT NULL CHECK(role IN ('viewer', 'editor')),
+  PRIMARY KEY (user_id, ledger_id)
+);
+`);
+
 export const EXPENSE_PRESETS = [
   ['餐饮', '🍜', '#E25B32'],
   ['交通', '🚌', '#3D7A9A'],
@@ -169,7 +183,7 @@ function mapByName(rows) {
   return Object.fromEntries(rows.map((row) => [row.name, row]));
 }
 
-export function createUser(username, password, nickname, { demo = false } = {}) {
+export function createUser(username, password, nickname, { demo = false, admin = false } = {}) {
   return withTx(() => {
     const now = new Date().toISOString();
     const info = db.prepare(`INSERT INTO users (username, password_hash, nickname, created_at) VALUES (?, ?, ?, ?)`).run(
@@ -200,6 +214,7 @@ export function createUser(username, password, nickname, { demo = false } = {}) 
           ['信用卡', 'credit', '💳', 0],
         ]);
     if (demo) seedDemo(userId, now);
+    if (admin) db.prepare(`UPDATE users SET is_admin=1 WHERE id=?`).run(userId);
     return userId;
   });
 }
@@ -320,40 +335,103 @@ const TX_SELECT = `
   LEFT JOIN categories c ON c.id = t.category_id
 `;
 
-export function listTransactions(userId, { from, to, ledgerId = 0, q = '' }) {
+export function accessibleLedgerIds(user) {
+  if (user.is_admin) return db.prepare(`SELECT id FROM ledgers ORDER BY sort, id`).all().map((row) => row.id);
+  return db.prepare(`
+    SELECT id FROM ledgers WHERE user_id = ?
+    UNION
+    SELECT ledger_id FROM ledger_permissions WHERE user_id = ?
+  `).all(user.id, user.id).map((row) => row.id);
+}
+
+export function ledgerRole(user, ledgerId) {
+  const ledger = db.prepare(`SELECT id, user_id FROM ledgers WHERE id=?`).get(ledgerId);
+  if (!ledger) return null;
+  if (user.is_admin) return ledger.user_id === user.id ? 'owner' : 'admin';
+  if (ledger.user_id === user.id) return 'owner';
+  return db.prepare(`SELECT role FROM ledger_permissions WHERE user_id=? AND ledger_id=?`).get(user.id, ledgerId)?.role || null;
+}
+
+export function canReadLedger(user, ledgerId) {
+  return Boolean(ledgerRole(user, ledgerId));
+}
+
+export function canWriteLedger(user, ledgerId) {
+  const role = ledgerRole(user, ledgerId);
+  return role === 'owner' || role === 'admin' || role === 'editor';
+}
+
+export function ledgersFor(user) {
+  const rows = user.is_admin
+    ? db.prepare(`SELECT id, name, icon, color, sort, user_id FROM ledgers ORDER BY sort, id`).all()
+    : db.prepare(`
+        SELECT l.id, l.name, l.icon, l.color, l.sort, l.user_id,
+               CASE WHEN l.user_id = ? THEN 'owner' ELSE p.role END AS role
+        FROM ledgers l
+        LEFT JOIN ledger_permissions p ON p.ledger_id = l.id AND p.user_id = ?
+        WHERE l.user_id = ? OR p.user_id = ?
+        ORDER BY l.sort, l.id
+      `).all(user.id, user.id, user.id, user.id);
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    icon: row.icon,
+    color: row.color,
+    sort: row.sort,
+    role: user.is_admin ? (row.user_id === user.id ? 'owner' : 'admin') : row.role,
+  }));
+}
+
+function ledgerScope(user, ledgerId) {
+  if (ledgerId) return canReadLedger(user, ledgerId) ? [Number(ledgerId)] : [];
+  return accessibleLedgerIds(user);
+}
+
+export function listTransactions(user, { from, to, ledgerId = 0, q = '' }) {
+  const scope = ledgerScope(user, ledgerId);
+  if (!scope.length) return [];
+  const marks = scope.map(() => '?').join(',');
   const like = q ? `%${String(q).replace(/[%_]/g, '')}%` : '';
   return db.prepare(`${TX_SELECT}
-    WHERE t.user_id = ?
+    WHERE t.ledger_id IN (${marks})
       AND t.occurred_on >= ?
       AND t.occurred_on <= ?
-      AND (? = 0 OR t.ledger_id = ?)
       AND (? = '' OR t.note LIKE ? OR t.tags LIKE ? OR IFNULL(c.name, '') LIKE ? OR a.name LIKE ?)
     ORDER BY t.occurred_on DESC, t.id DESC
     LIMIT 2000
-  `).all(userId, from, to, ledgerId, ledgerId, like, like, like, like, like);
+  `).all(...scope, from, to, like, like, like, like, like);
 }
 
-export function listBudgets(userId, month, ledgerId = 0) {
+export function listBudgets(user, month, ledgerId = 0) {
+  const scope = ledgerScope(user, ledgerId);
+  if (!scope.length) return [];
+  const marks = scope.map(() => '?').join(',');
   return db.prepare(`
     SELECT b.id, b.ledger_id, b.category_id, b.month, b.amount_cents,
            l.name AS ledger_name, c.name AS category_name, c.icon AS category_icon, c.color AS category_color
     FROM budgets b
     JOIN ledgers l ON l.id = b.ledger_id
     LEFT JOIN categories c ON c.id = b.category_id
-    WHERE b.user_id = ? AND b.month = ? AND (? = 0 OR b.ledger_id = ?)
+    WHERE b.ledger_id IN (${marks}) AND b.month = ?
     ORDER BY b.category_id, b.ledger_id
-  `).all(userId, month, ledgerId, ledgerId);
+  `).all(...scope, month);
 }
 
-export function recentDates(userId) {
+export function recentDates(user) {
+  const ids = accessibleLedgerIds(user);
+  if (!ids.length) return [];
+  const marks = ids.map(() => '?').join(',');
   const d = new Date();
   d.setDate(d.getDate() - 120);
   const since = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  return db.prepare(`SELECT DISTINCT occurred_on FROM transactions WHERE user_id=? AND occurred_on>=? ORDER BY occurred_on`).all(userId, since).map((row) => row.occurred_on);
+  return db.prepare(`SELECT DISTINCT occurred_on FROM transactions WHERE ledger_id IN (${marks}) AND occurred_on>=? ORDER BY occurred_on`).all(...ids, since).map((row) => row.occurred_on);
 }
 
-export function collectTags(userId) {
-  const rows = db.prepare(`SELECT tags FROM transactions WHERE user_id=? AND tags != '' ORDER BY id DESC LIMIT 300`).all(userId);
+export function collectTags(user) {
+  const ids = accessibleLedgerIds(user);
+  if (!ids.length) return [];
+  const marks = ids.map(() => '?').join(',');
+  const rows = db.prepare(`SELECT tags FROM transactions WHERE ledger_id IN (${marks}) AND tags != '' ORDER BY id DESC LIMIT 300`).all(...ids);
   const tags = new Set();
   for (const row of rows) {
     for (const tag of row.tags.split(',')) if (tag) tags.add(tag);
@@ -362,5 +440,5 @@ export function collectTags(userId) {
 }
 
 export function publicUser(row) {
-  return { id: row.id, username: row.username, nickname: row.nickname };
+  return { id: row.id, username: row.username, nickname: row.nickname, isAdmin: Boolean(row.is_admin) };
 }

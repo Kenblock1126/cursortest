@@ -9,6 +9,7 @@ import {
   db,
   ensureDemo,
   createUser,
+  hashPassword,
   verifyPassword,
   owned,
   accountsWithBalance,
@@ -20,10 +21,16 @@ import {
   publicUser,
   localToday,
   COLOR_CHOICES,
+  accessibleLedgerIds,
+  ledgerRole,
+  canReadLedger,
+  canWriteLedger,
+  ledgersFor,
 } from './db.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || '0.0.0.0';
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -117,7 +124,7 @@ function auth(req, res, next) {
   const token = req.cookies?.sid;
   if (!token) return res.status(401).json({ error: '请先登录' });
   const user = db.prepare(`
-    SELECT u.id, u.username, u.nickname FROM sessions s
+    SELECT u.id, u.username, u.nickname, u.is_admin FROM sessions s
     JOIN users u ON u.id = s.user_id WHERE s.token = ?
   `).get(token);
   if (!user) return res.status(401).json({ error: '登录已过期' });
@@ -128,15 +135,25 @@ function auth(req, res, next) {
 function setSession(res, userId) {
   const token = crypto.randomBytes(24).toString('hex');
   db.prepare(`INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)`).run(token, userId, new Date().toISOString());
-  res.cookie('sid', token, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: 30 * 24 * 3600 * 1000 });
+  res.cookie('sid', token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/',
+    maxAge: 30 * 24 * 3600 * 1000,
+  });
 }
 
 function ledgerIdOf(req) {
   const raw = req.query.ledgerId;
   if (!raw || raw === 'all') return 0;
   const id = Number(raw);
-  if (!owned('ledgers', id, req.user.id)) throw new HttpError(404, '没有这个账本');
+  if (!canReadLedger(req.user, id)) throw new HttpError(404, '没有这个账本');
   return id;
+}
+
+function requireAdmin(req) {
+  if (!req.user.is_admin) throw new HttpError(403, '只有管理员能做这件事');
 }
 
 function readRange(req) {
@@ -156,12 +173,12 @@ function loadBootstrap(user) {
   const accounts = accountsWithBalance(user.id);
   return {
     user: publicUser(user),
-    ledgers: db.prepare(`SELECT id, name, icon, color, sort FROM ledgers WHERE user_id=? ORDER BY sort, id`).all(user.id),
+    ledgers: ledgersFor(user),
     accounts,
     netWorth: netWorth(accounts),
     categories: db.prepare(`SELECT id, name, kind, icon, color, sort, custom FROM categories WHERE user_id=? ORDER BY kind, sort, id`).all(user.id),
-    tags: collectTags(user.id),
-    recentDates: recentDates(user.id),
+    tags: collectTags(user),
+    recentDates: recentDates(user),
   };
 }
 
@@ -175,10 +192,11 @@ app.post('/api/auth/register', wrap((req, res) => {
   const nickname = String(req.body?.nickname || username).trim().slice(0, 20) || username;
   if (!/^[\w\u4e00-\u9fa5]{2,20}$/.test(username)) throw new HttpError(400, '用户名用 2 到 20 位中文、字母或数字');
   if (password.length < 6 || password.length > 64) throw new HttpError(400, '密码至少 6 位');
+  if (process.env.NODE_ENV === 'production') throw new HttpError(403, '请让管理员开账号');
   if (db.prepare(`SELECT id FROM users WHERE username=?`).get(username)) throw new HttpError(409, '这个用户名已经有人用了');
   const userId = createUser(username, password, nickname);
   setSession(res, userId);
-  const user = db.prepare(`SELECT id, username, nickname FROM users WHERE id=?`).get(userId);
+  const user = db.prepare(`SELECT id, username, nickname, is_admin FROM users WHERE id=?`).get(userId);
   res.json(publicUser(user));
 }));
 
@@ -208,12 +226,22 @@ app.patch('/api/me', auth, wrap((req, res) => {
   res.json({ ...publicUser(req.user), nickname });
 }));
 
+app.post('/api/me/password', auth, wrap((req, res) => {
+  const current = String(req.body?.current || '');
+  const next = String(req.body?.next || '');
+  const user = db.prepare(`SELECT password_hash FROM users WHERE id=?`).get(req.user.id);
+  if (!verifyPassword(current, user.password_hash)) throw new HttpError(401, '原来的密码不对');
+  if (next.length < 6 || next.length > 64) throw new HttpError(400, '新密码至少 6 位');
+  db.prepare(`UPDATE users SET password_hash=? WHERE id=?`).run(hashPassword(next), req.user.id);
+  res.json({ ok: true });
+}));
+
 app.get('/api/bootstrap', auth, wrap((req, res) => {
   res.json(loadBootstrap(req.user));
 }));
 
 app.get('/api/ledgers', auth, wrap((req, res) => {
-  res.json(db.prepare(`SELECT id, name, icon, color, sort FROM ledgers WHERE user_id=? ORDER BY sort, id`).all(req.user.id));
+  res.json(ledgersFor(req.user));
 }));
 
 app.post('/api/ledgers', auth, wrap((req, res) => {
@@ -240,14 +268,16 @@ app.patch('/api/ledgers/:id', auth, wrap((req, res) => {
 }));
 
 app.delete('/api/ledgers/:id', auth, wrap((req, res) => {
-  const row = owned('ledgers', Number(req.params.id), req.user.id);
-  if (!row) throw new HttpError(404, '没有这个账本');
-  const count = db.prepare(`SELECT COUNT(*) AS n FROM ledgers WHERE user_id=?`).get(req.user.id).n;
+  const row = db.prepare(`SELECT * FROM ledgers WHERE id=?`).get(Number(req.params.id));
+  const role = row && ledgerRole(req.user, row.id);
+  if (!row || (role !== 'owner' && role !== 'admin')) throw new HttpError(404, '没有这个账本');
+  const count = db.prepare(`SELECT COUNT(*) AS n FROM ledgers WHERE user_id=?`).get(row.user_id).n;
   if (count <= 1) throw new HttpError(400, '至少留一本账');
   db.exec('BEGIN');
   try {
-    db.prepare(`DELETE FROM transactions WHERE ledger_id=? AND user_id=?`).run(row.id, req.user.id);
-    db.prepare(`DELETE FROM budgets WHERE ledger_id=? AND user_id=?`).run(row.id, req.user.id);
+    db.prepare(`DELETE FROM transactions WHERE ledger_id=?`).run(row.id);
+    db.prepare(`DELETE FROM budgets WHERE ledger_id=?`).run(row.id);
+    db.prepare(`DELETE FROM ledger_permissions WHERE ledger_id=?`).run(row.id);
     db.prepare(`DELETE FROM ledgers WHERE id=?`).run(row.id);
     db.exec('COMMIT');
   } catch (error) {
@@ -330,6 +360,22 @@ app.delete('/api/categories/:id', auth, wrap((req, res) => {
   res.json({ ok: true });
 }));
 
+function usableAccount(req, accountId, existingId) {
+  const account = db.prepare(`SELECT * FROM accounts WHERE id=?`).get(accountId);
+  if (!account) return null;
+  if (account.user_id === req.user.id) return account;
+  if (existingId && account.id === existingId) return account;
+  return null;
+}
+
+function usableCategory(req, categoryId, existingId, kind) {
+  const category = db.prepare(`SELECT * FROM categories WHERE id=?`).get(categoryId);
+  if (!category || category.kind !== kind) return null;
+  if (category.user_id === req.user.id) return category;
+  if (existingId && category.id === existingId) return category;
+  return null;
+}
+
 function readTransaction(req, existing) {
   const kind = req.body?.kind || existing?.kind;
   if (!['expense', 'income', 'transfer'].includes(kind)) throw new HttpError(400, '类型不对');
@@ -338,21 +384,21 @@ function readTransaction(req, existing) {
   const occurredOn = req.body?.occurredOn || existing?.occurred_on || localToday();
   if (!isDate(occurredOn)) throw new HttpError(400, '日期不对');
   const ledgerId = Number(req.body?.ledgerId ?? existing?.ledger_id);
-  if (!owned('ledgers', ledgerId, req.user.id)) throw new HttpError(400, '账本不对');
+  if (!canWriteLedger(req.user, ledgerId)) throw new HttpError(403, '这本账你只能看');
   const accountId = Number(req.body?.accountId ?? existing?.account_id);
-  const account = owned('accounts', accountId, req.user.id);
+  const account = usableAccount(req, accountId, existing?.account_id);
   if (!account) throw new HttpError(400, '账户不对');
   let categoryId = null;
   let toAccountId = null;
   if (kind === 'transfer') {
     toAccountId = Number(req.body?.toAccountId ?? existing?.to_account_id);
-    const target = owned('accounts', toAccountId, req.user.id);
+    const target = usableAccount(req, toAccountId, existing?.to_account_id);
     if (!target) throw new HttpError(400, '转入账户不对');
     if (target.id === account.id) throw new HttpError(400, '转出和转入要是两个账户');
   } else {
     categoryId = Number(req.body?.categoryId ?? existing?.category_id);
-    const category = owned('categories', categoryId, req.user.id);
-    if (!category || category.kind !== kind) throw new HttpError(400, '分类和收支对不上');
+    const category = usableCategory(req, categoryId, existing?.category_id, kind);
+    if (!category) throw new HttpError(400, '分类和收支对不上');
   }
   const note = String(req.body?.note ?? existing?.note ?? '').trim().slice(0, 100);
   const tags = normTags(req.body?.tags ?? existing?.tags ?? '');
@@ -361,7 +407,7 @@ function readTransaction(req, existing) {
 
 app.get('/api/transactions', auth, wrap((req, res) => {
   const { from, to } = readRange(req);
-  res.json(listTransactions(req.user.id, { from, to, ledgerId: ledgerIdOf(req), q: String(req.query.q || '') }));
+  res.json(listTransactions(req.user, { from, to, ledgerId: ledgerIdOf(req), q: String(req.query.q || '') }));
 }));
 
 app.post('/api/transactions', auth, wrap((req, res) => {
@@ -370,26 +416,26 @@ app.post('/api/transactions', auth, wrap((req, res) => {
     INSERT INTO transactions (user_id, ledger_id, category_id, account_id, to_account_id, kind, amount_cents, note, tags, occurred_on, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(req.user.id, row.ledgerId, row.categoryId, row.accountId, row.toAccountId, row.kind, row.amount, row.note, row.tags, row.occurredOn, new Date().toISOString());
-  const saved = listTransactions(req.user.id, { from: row.occurredOn, to: row.occurredOn }).find((item) => item.id === Number(info.lastInsertRowid));
+  const saved = listTransactions(req.user, { from: row.occurredOn, to: row.occurredOn }).find((item) => item.id === Number(info.lastInsertRowid));
   res.json(saved);
 }));
 
 app.patch('/api/transactions/:id', auth, wrap((req, res) => {
-  const existing = owned('transactions', Number(req.params.id), req.user.id);
-  if (!existing) throw new HttpError(404, '没有这笔账');
+  const existing = db.prepare(`SELECT * FROM transactions WHERE id=?`).get(Number(req.params.id));
+  if (!existing || !canWriteLedger(req.user, existing.ledger_id)) throw new HttpError(404, '没有这笔账');
   const row = readTransaction(req, existing);
   db.prepare(`
     UPDATE transactions
     SET ledger_id=?, category_id=?, account_id=?, to_account_id=?, kind=?, amount_cents=?, note=?, tags=?, occurred_on=?
     WHERE id=?
   `).run(row.ledgerId, row.categoryId, row.accountId, row.toAccountId, row.kind, row.amount, row.note, row.tags, row.occurredOn, existing.id);
-  const saved = listTransactions(req.user.id, { from: row.occurredOn, to: row.occurredOn }).find((item) => item.id === existing.id);
+  const saved = listTransactions(req.user, { from: row.occurredOn, to: row.occurredOn }).find((item) => item.id === existing.id);
   res.json(saved);
 }));
 
 app.delete('/api/transactions/:id', auth, wrap((req, res) => {
-  const existing = owned('transactions', Number(req.params.id), req.user.id);
-  if (!existing) throw new HttpError(404, '没有这笔账');
+  const existing = db.prepare(`SELECT * FROM transactions WHERE id=?`).get(Number(req.params.id));
+  if (!existing || !canWriteLedger(req.user, existing.ledger_id)) throw new HttpError(404, '没有这笔账');
   db.prepare(`DELETE FROM transactions WHERE id=?`).run(existing.id);
   res.json({ ok: true });
 }));
@@ -397,14 +443,15 @@ app.delete('/api/transactions/:id', auth, wrap((req, res) => {
 app.get('/api/budgets', auth, wrap((req, res) => {
   const month = req.query.month || localToday().slice(0, 7);
   if (!isMonth(month)) throw new HttpError(400, '月份不对');
-  res.json(listBudgets(req.user.id, month, ledgerIdOf(req)));
+  res.json(listBudgets(req.user, month, ledgerIdOf(req)));
 }));
 
 app.put('/api/budgets', auth, wrap((req, res) => {
   const month = req.body?.month;
   if (!isMonth(month)) throw new HttpError(400, '月份不对');
-  const ledger = owned('ledgers', Number(req.body?.ledgerId), req.user.id);
-  if (!ledger) throw new HttpError(400, '账本不对');
+  const ledgerId = Number(req.body?.ledgerId);
+  if (!canWriteLedger(req.user, ledgerId)) throw new HttpError(403, '这本账你只能看');
+  const ledger = db.prepare(`SELECT * FROM ledgers WHERE id=?`).get(ledgerId);
   const categoryId = Number(req.body?.categoryId || 0);
   if (categoryId !== 0) {
     const category = owned('categories', categoryId, req.user.id);
@@ -421,7 +468,7 @@ app.put('/api/budgets', auth, wrap((req, res) => {
       ON CONFLICT(user_id, ledger_id, category_id, month) DO UPDATE SET amount_cents=excluded.amount_cents
     `).run(req.user.id, ledger.id, categoryId, month, amount);
   }
-  res.json(listBudgets(req.user.id, month, ledger.id));
+  res.json(listBudgets(req.user, month, ledger.id));
 }));
 
 app.post('/api/parse', auth, wrap((req, res) => {
@@ -432,7 +479,7 @@ app.post('/api/parse', auth, wrap((req, res) => {
 
 app.get('/api/export', auth, wrap((req, res) => {
   const ledgerId = ledgerIdOf(req);
-  const rows = listTransactions(req.user.id, { from: '2000-01-01', to: '2099-12-31', ledgerId });
+  const rows = listTransactions(req.user, { from: '2000-01-01', to: '2099-12-31', ledgerId });
   const kindLabel = { expense: '支出', income: '收入', transfer: '转账' };
   const lines = [['日期', '类型', '分类', '金额', '账户', '转入账户', '账本', '备注', '标签'].join(',')];
   for (const row of [...rows].reverse()) {
@@ -463,7 +510,16 @@ app.post('/api/import', auth, wrap((req, res) => {
   let created = 0;
   const findOrCreate = {
     ledger(name) {
-      const label = name || '日常';
+      const label = (name || '日常').slice(0, 12);
+      const ids = accessibleLedgerIds(req.user);
+      if (ids.length) {
+        const marks = ids.map(() => '?').join(',');
+        const found = db.prepare(`SELECT * FROM ledgers WHERE name=? AND id IN (${marks})`).all(label, ...ids)
+          .find((item) => canWriteLedger(req.user, item.id));
+        if (found) return found;
+        const locked = db.prepare(`SELECT id FROM ledgers WHERE name=? AND id IN (${marks})`).get(label, ...ids);
+        if (locked) throw new HttpError(403, `「${label}」你只能看，不能导入`);
+      }
       let row = db.prepare(`SELECT * FROM ledgers WHERE user_id=? AND name=?`).get(req.user.id, label);
       if (!row) {
         const sort = db.prepare(`SELECT COALESCE(MAX(sort), 0) + 1 AS n FROM ledgers WHERE user_id=?`).get(req.user.id).n;
@@ -535,6 +591,61 @@ app.post('/api/import', auth, wrap((req, res) => {
   res.json({ created, skipped: errors.length, errors: errors.slice(0, 8) });
 }));
 
+app.get('/api/admin/overview', auth, wrap((req, res) => {
+  requireAdmin(req);
+  const users = db.prepare(`SELECT id, username, nickname, is_admin FROM users ORDER BY id`).all()
+    .map((row) => ({ id: row.id, username: row.username, nickname: row.nickname, isAdmin: Boolean(row.is_admin) }));
+  const ledgers = db.prepare(`
+    SELECT l.id, l.name, l.icon, u.username AS owner
+    FROM ledgers l JOIN users u ON u.id = l.user_id
+    ORDER BY l.id
+  `).all();
+  const permissions = db.prepare(`SELECT user_id AS userId, ledger_id AS ledgerId, role FROM ledger_permissions`).all();
+  res.json({ users, ledgers, permissions });
+}));
+
+app.post('/api/admin/users', auth, wrap((req, res) => {
+  requireAdmin(req);
+  const username = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+  const nickname = String(req.body?.nickname || username).trim().slice(0, 20) || username;
+  if (!/^[\w\u4e00-\u9fa5]{2,20}$/.test(username)) throw new HttpError(400, '用户名用 2 到 20 位中文、字母或数字');
+  if (password.length < 6 || password.length > 64) throw new HttpError(400, '密码至少 6 位');
+  if (db.prepare(`SELECT id FROM users WHERE username=?`).get(username)) throw new HttpError(409, '这个用户名已经有人用了');
+  const userId = createUser(username, password, nickname);
+  const user = db.prepare(`SELECT id, username, nickname, is_admin FROM users WHERE id=?`).get(userId);
+  res.json(publicUser(user));
+}));
+
+app.patch('/api/admin/users/:id', auth, wrap((req, res) => {
+  requireAdmin(req);
+  const user = db.prepare(`SELECT id FROM users WHERE id=?`).get(Number(req.params.id));
+  if (!user) throw new HttpError(404, '没有这个账号');
+  const password = String(req.body?.password || '');
+  if (password.length < 6 || password.length > 64) throw new HttpError(400, '密码至少 6 位');
+  db.prepare(`UPDATE users SET password_hash=? WHERE id=?`).run(hashPassword(password), user.id);
+  res.json({ ok: true });
+}));
+
+app.put('/api/admin/permissions', auth, wrap((req, res) => {
+  requireAdmin(req);
+  const ledger = db.prepare(`SELECT id, user_id FROM ledgers WHERE id=?`).get(Number(req.body?.ledgerId));
+  const user = db.prepare(`SELECT id FROM users WHERE id=?`).get(Number(req.body?.userId));
+  if (!ledger || !user) throw new HttpError(400, '账本或账号不对');
+  if (ledger.user_id === user.id) throw new HttpError(400, '账本主人本来就能改');
+  const role = req.body?.role || '';
+  if (role !== 'viewer' && role !== 'editor' && role !== '') throw new HttpError(400, '权限只能是只读、可编辑或取消');
+  if (!role) {
+    db.prepare(`DELETE FROM ledger_permissions WHERE user_id=? AND ledger_id=?`).run(user.id, ledger.id);
+  } else {
+    db.prepare(`
+      INSERT INTO ledger_permissions (user_id, ledger_id, role) VALUES (?, ?, ?)
+      ON CONFLICT(user_id, ledger_id) DO UPDATE SET role=excluded.role
+    `).run(user.id, ledger.id, role);
+  }
+  res.json({ ok: true });
+}));
+
 app.use('/api', (req, res) => {
   res.status(404).json({ error: '没有这个接口' });
 });
@@ -556,7 +667,7 @@ app.use((error, req, res, next) => {
   next(error);
 });
 
-ensureDemo();
-app.listen(PORT, () => {
-  console.log(`圆圆记账 API http://127.0.0.1:${PORT}`);
+if (process.env.NODE_ENV !== 'production') ensureDemo();
+app.listen(PORT, HOST, () => {
+  console.log(`圆圆记账 API http://${HOST}:${PORT}`);
 });

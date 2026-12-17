@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { money } from '../format';
 import { useBook } from '../store';
-import { PageHead } from './ui';
+import { Overlay, PageHead } from './ui';
 
 const TYPES = [
   ['cash', '现金'],
@@ -34,13 +34,12 @@ export function Assets({ onOpen }) {
       <AccountGroup title="资金账户" accounts={assets} onEdit={setEditing} />
       <AccountGroup title="信用卡" accounts={credits} onEdit={setEditing} debt />
       <button type="button" className="btn btn-ghost wide" onClick={() => setEditing({ name: '', type: 'cash', icon: '💵', initialYuan: '' })}>添加账户</button>
-      {editing ? (
-        <AccountForm
-          initial={editing}
-          onClose={() => setEditing(null)}
-          onSaved={() => { setEditing(null); refresh(); flash('账户更新了'); }}
-        />
-      ) : null}
+      <AccountForm
+        open={!!editing}
+        initial={editing}
+        onClose={() => setEditing(null)}
+        onSaved={() => { setEditing(null); refresh(); flash('账户更新了'); }}
+      />
     </div>
   );
 }
@@ -65,13 +64,25 @@ function AccountGroup({ title, accounts, onEdit, debt }) {
   );
 }
 
-function AccountForm({ initial, onClose, onSaved }) {
-  const creating = !initial.id;
-  const [name, setName] = useState(initial.name || '');
-  const [type, setType] = useState(initial.type || 'cash');
-  const [icon, setIcon] = useState(initial.icon || '💵');
-  const [yuan, setYuan] = useState(initial.balance_cents === undefined ? '' : (initial.initial_cents / 100).toFixed(2));
+function AccountForm({ initial, open, onClose, onSaved }) {
+  const kept = useRef(initial);
+  if (initial) kept.current = initial;
+  const data = kept.current;
+  const creating = !data?.id;
+  const [name, setName] = useState(data?.name || '');
+  const [type, setType] = useState(data?.type || 'cash');
+  const [icon, setIcon] = useState(data?.icon || '💵');
+  const [yuan, setYuan] = useState(data?.balance_cents === undefined ? '' : ((data?.initial_cents || 0) / 100).toFixed(2));
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!initial) return;
+    setName(initial.name || '');
+    setType(initial.type || 'cash');
+    setIcon(initial.icon || '💵');
+    setYuan(initial.balance_cents === undefined ? '' : ((initial.initial_cents || 0) / 100).toFixed(2));
+    setError('');
+  }, [initial]);
 
   async function save(event) {
     event.preventDefault();
@@ -98,9 +109,11 @@ function AccountForm({ initial, onClose, onSaved }) {
     }
   }
 
+  if (!data) return null;
+
   return (
-    <div className="mask" onMouseDown={onClose}>
-      <form className="dialog" onSubmit={save} onMouseDown={(event) => event.stopPropagation()}>
+    <Overlay open={open} onClose={onClose} variant="dialog" label={creating ? '新账户' : '编辑账户'}>
+      <form className="dialog-form" onSubmit={save}>
         <h3>{creating ? '新账户' : '编辑账户'}</h3>
         <label>名称<input value={name} maxLength={16} onChange={(event) => setName(event.target.value)} /></label>
         {creating ? (
@@ -124,6 +137,6 @@ function AccountForm({ initial, onClose, onSaved }) {
           <button className="btn btn-primary" type="submit">保存</button>
         </div>
       </form>
-    </div>
+    </Overlay>
   );
 }

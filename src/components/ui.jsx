@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { useBook } from '../store';
 
 export function Icon({ name }) {
@@ -49,37 +50,73 @@ export function LedgerSelect() {
   );
 }
 
-export function Mask({ title, onClose, children, wide }) {
+export function Overlay({ open, onClose, variant = 'sheet', label, wide, children }) {
+  const [mounted, setMounted] = useState(open);
+  const [leaving, setLeaving] = useState(false);
+  const cache = useRef(children);
+  if (open) cache.current = children;
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      setLeaving(false);
+      return undefined;
+    }
+    if (!mounted) return undefined;
+    setLeaving(true);
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const timer = setTimeout(() => setMounted(false), reduce ? 0 : 280);
+    return () => clearTimeout(timer);
+  }, [open, mounted]);
+
+  if (!mounted) return null;
+  const panel = variant === 'dialog' ? 'dialog' : (wide ? 'sheet sheet-wide' : 'sheet');
   return (
-    <div className="mask" onMouseDown={onClose}>
+    <div className={leaving ? 'mask out' : 'mask'} onMouseDown={onClose}>
       <div
-        className={wide ? 'sheet sheet-wide' : 'sheet'}
+        className={leaving ? `${panel} out` : panel}
         role="dialog"
         aria-modal="true"
-        aria-label={title}
+        aria-label={label}
         onMouseDown={(event) => event.stopPropagation()}
       >
-        <div className="sheet-bar">
-          <h2>{title}</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">×</button>
-        </div>
-        {children}
+        {open && !leaving ? children : cache.current}
       </div>
     </div>
   );
 }
 
-export function Confirm({ title, body, confirmLabel, onConfirm, onClose }) {
+export function Fold({ open, children }) {
+  const cache = useRef(null);
+  if (open) cache.current = children;
   return (
-    <div className="mask" onMouseDown={onClose}>
-      <div className="dialog" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
-        <h3>{title}</h3>
-        <p>{body}</p>
-        <div className="row-end">
-          <button type="button" className="btn btn-ghost" onClick={onClose}>取消</button>
-          <button type="button" className="btn btn-danger" onClick={onConfirm}>{confirmLabel}</button>
-        </div>
-      </div>
+    <div className={open ? 'fold open' : 'fold'}>
+      <div className="fold-inner" inert={open ? undefined : true}>{open ? children : cache.current}</div>
     </div>
+  );
+}
+
+export function Mask({ title, onClose, children, wide, open = true }) {
+  return (
+    <Overlay open={open} onClose={onClose} variant="sheet" label={title} wide={wide}>
+      <div className="sheet-bar">
+        <h2>{title}</h2>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">×</button>
+      </div>
+      {children}
+    </Overlay>
+  );
+}
+
+export function Confirm({ title, body, confirmLabel, onConfirm, onClose, open = true }) {
+  return (
+    <Overlay open={open} onClose={onClose} variant="dialog" label={title}>
+      <h3>{title}</h3>
+      <p>{body}</p>
+      <div className="row-end">
+        <button type="button" className="btn btn-ghost" onClick={onClose}>取消</button>
+        <button type="button" className="btn btn-danger" onClick={onConfirm}>{confirmLabel}</button>
+      </div>
+    </Overlay>
   );
 }

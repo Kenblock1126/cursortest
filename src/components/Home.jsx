@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import { groupByDay, money, prettyDate, shiftMonth, streakFromDates, sumKind, todayStr } from '../format';
 import { useBook } from '../store';
 import { Pet } from './Pet';
-import { Confirm, LedgerSelect, PageHead } from './ui';
+import { Confirm, Fold, LedgerSelect, Overlay, PageHead } from './ui';
 
 const FILTERS = [
   ['all', '全部'],
@@ -18,6 +18,11 @@ export function Home({ onOpen }) {
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(null);
   const [confirming, setConfirming] = useState(false);
+  const [openDays, setOpenDays] = useState([]);
+
+  useEffect(() => {
+    setOpenDays([]);
+  }, [month]);
 
   const filtered = useMemo(() => tx.filter((row) => {
     if (filter !== 'all' && row.kind !== filter) return false;
@@ -113,52 +118,68 @@ export function Home({ onOpen }) {
                 <button type="button" key={value} className={filter === value ? 'on' : ''} onClick={() => setFilter(value)}>{label}</button>
               ))}
             </div>
-            <input id="search" className="search" value={query} placeholder="搜这个月的备注、分类、账户" onChange={(event) => setQuery(event.target.value)} />
+            <input id="search" className="search" value={query} placeholder="搜这个月的备注、分类、账户" onChange={(event) => {
+              const next = event.target.value;
+              setQuery(next);
+              if (!next.trim()) setOpenDays([]);
+            }} />
           </div>
           {loading && !tx.length ? <p className="empty">正在把这个月的账翻出来…</p> : null}
           {!loading && !groups.length ? <p className="empty">{query ? '没有符合的账单。' : '这个月还是空白的。记第一笔吧。'}</p> : null}
-          {groups.map(([day, rows]) => (
+          {groups.map(([day, rows]) => {
+            const open = Boolean(query.trim()) || openDays.includes(day);
+            return (
             <section key={day} className="day-card">
-              <header>
-                <strong>{prettyDate(day)}</strong>
-                <span>
-                  {sumKind(rows, 'expense') ? <em className="money-out">支 {money(sumKind(rows, 'expense'))}</em> : null}
-                  {sumKind(rows, 'income') ? <em className="money-in">收 {money(sumKind(rows, 'income'))}</em> : null}
-                </span>
+              <header className={open ? 'open' : ''}>
+                <button
+                  type="button"
+                  className="day-toggle"
+                  aria-expanded={open}
+                  onClick={() => setOpenDays((days) => (days.includes(day) ? days.filter((item) => item !== day) : [...days, day]))}
+                >
+                  <strong>{prettyDate(day)}</strong>
+                  <span>
+                    {sumKind(rows, 'expense') ? <em className="money-out">支 {money(sumKind(rows, 'expense'))}</em> : null}
+                    {sumKind(rows, 'income') ? <em className="money-in">收 {money(sumKind(rows, 'income'))}</em> : null}
+                  </span>
+                </button>
               </header>
-              <ul>
-                {rows.map((row) => (
-                  <li key={row.id}>
-                    <button type="button" className="tx" onClick={() => setActive(row)}>
-                      <span className="tx-icon" style={{ background: row.category_color ? `${row.category_color}22` : '#F6EFE6' }}>
-                        {row.kind === 'transfer' ? '↔' : row.category_icon}
-                      </span>
-                      <span className="tx-main">
-                        <strong>{row.note || row.category_name || '转账'}</strong>
-                        <small>
-                          {row.kind === 'transfer'
-                            ? `${row.account_name} → ${row.to_account_name}`
-                            : `${row.category_name} · ${row.account_icon} ${row.account_name}`}
-                          {ledgerId === 'all' ? ` · ${row.ledger_icon}${row.ledger_name}` : ''}
-                          {row.tags ? ` · ${row.tags.split(',').map((tag) => `#${tag}`).join(' ')}` : ''}
-                        </small>
-                      </span>
-                      <span className={row.kind === 'income' ? 'money-in' : row.kind === 'expense' ? 'money-out' : ''}>
-                        {row.kind === 'income' ? '+' : row.kind === 'expense' ? '-' : ''}{money(row.amount_cents)}
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
+              <Fold open={open}>
+                <ul>
+                  {rows.map((row) => (
+                    <li key={row.id}>
+                      <button type="button" className="tx" onClick={() => setActive(row)}>
+                        <span className="tx-icon" style={{ background: row.category_color ? `${row.category_color}22` : '#F6EFE6' }}>
+                          {row.kind === 'transfer' ? '↔' : row.category_icon}
+                        </span>
+                        <span className="tx-main">
+                          <strong>{row.note || row.category_name || '转账'}</strong>
+                          <small>
+                            {row.kind === 'transfer'
+                              ? `${row.account_name} → ${row.to_account_name}`
+                              : `${row.category_name} · ${row.account_icon} ${row.account_name}`}
+                            {ledgerId === 'all' ? ` · ${row.ledger_icon}${row.ledger_name}` : ''}
+                            {row.tags ? ` · ${row.tags.split(',').map((tag) => `#${tag}`).join(' ')}` : ''}
+                          </small>
+                        </span>
+                        <span className={row.kind === 'income' ? 'money-in' : row.kind === 'expense' ? 'money-out' : ''}>
+                          {row.kind === 'income' ? '+' : row.kind === 'expense' ? '-' : ''}{money(row.amount_cents)}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </Fold>
             </section>
-          ))}
+            );
+          })}
         </div>
         <Receipt day={receiptDay} rows={receiptRows} isToday={receiptDay === today} />
       </div>
 
-      {active ? (
-        <div className="mask" onMouseDown={() => setActive(null)}>
-          <div className="dialog" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
+      <Overlay open={!!active} onClose={() => setActive(null)} variant="dialog" label="账单">
+        {active ? (
+          <>
             <div className="sheet-bar">
               <h3>{active.note || active.category_name || '转账'}</h3>
               <button type="button" className="icon-btn" onClick={() => setActive(null)} aria-label="关闭">×</button>
@@ -175,12 +196,10 @@ export function Home({ onOpen }) {
               <button type="button" className="btn btn-ghost" onClick={() => setConfirming(true)}>删除</button>
               <button type="button" className="btn btn-primary" onClick={() => { onOpen(active); setActive(null); }}>修改</button>
             </div>
-          </div>
-        </div>
-      ) : null}
-      {confirming ? (
-        <Confirm title="删掉这笔账？" body="删掉之后，账户余额也会一起改回来。" confirmLabel="删除" onClose={() => setConfirming(false)} onConfirm={remove} />
-      ) : null}
+          </>
+        ) : null}
+      </Overlay>
+      <Confirm open={confirming} title="删掉这笔账？" body="删掉之后，账户余额也会一起改回来。" confirmLabel="删除" onClose={() => setConfirming(false)} onConfirm={remove} />
     </div>
   );
 }
